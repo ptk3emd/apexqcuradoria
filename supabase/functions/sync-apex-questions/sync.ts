@@ -42,13 +42,22 @@ export async function synchronizeApex(url:string,key:string,rpc:Rpc,run:string) 
   if(row.reason==='exclusao_proposta'&&row.resolution==='applied') state.excluded=true;
  }
  const open=[...states.values()].filter(s=>s.quarantined).map(s=>s.question_id);
+ // Import the whole public catalog, prioritizing quarantine without excluding
+ // active (or other lifecycle) questions. Existing local edits are never upserted.
+ const candidates=[...open,...[...states.values()].filter(s=>!s.quarantined).map(s=>s.question_id)];
  let imported=0;
- for(let start=0;start<open.length;start+=200) {
-  const missing=await rpc('curation_apex_missing',{p_ids:open.slice(start,start+200)}) as string[];
+ // The missing-ID RPC accepts bigint[]; 1000 IDs keeps requests bounded and
+ // avoids dozens of extra calls each minute on a large catalog.
+ for(let start=0;start<candidates.length;start+=1000) {
+  const batch=candidates.slice(start,start+1000);
+  const missing=await rpc('curation_apex_missing',{p_ids:batch}) as string[];
+  const requested=new Set(batch);
+  if(!Array.isArray(missing)||missing.some(id=>typeof id!=='string'||!requested.has(id))||new Set(missing).size!==missing.length) throw new Error('Invalid missing Apex IDs');
   for(let i=0;i<missing.length;i+=50) {
    const ids=missing.slice(i,i+50);
    const questions=await get('questions',{select:CONTENT,id:`in.(${ids.join(',')})`,order:'id.asc',limit:'50'});
-   if(questions.length!==ids.length) throw new Error('Quarantine source question disappeared; retry on next run');
+   const returned=new Set(questions.map(q=>String(q.id)));
+   if(questions.length!==ids.length||ids.some(id=>!returned.has(id))) throw new Error('Source question disappeared or changed during import; retry on next run');
    imported+=await rpc('curation_apex_import',{p_run:run,p_questions:questions});
   }
  }

@@ -3,7 +3,7 @@
 The curation project (`jcbinmjiimqomjdyfdia`) maintains a server-side mirror of
 public-question availability in Apex Medicina (`beedxpjaufgujusyuziq`). It reads:
 
-- `public.questions`: catalog IDs and full content only for missing quarantine questions;
+- `public.questions`: catalog IDs and full content only for missing public questions;
 - `public.question_lifecycle`: lifecycle state (a missing lifecycle row means active);
 - `public.question_quarantine`: open public quarantines and applied exclusion proposals.
 
@@ -28,8 +28,10 @@ The worker reuses the server-only `APEX_SERVICE_ROLE_KEY` and optional
 with keyset pagination, including repeated public-question IDs in historical
 quarantines (UUID cursor). Failed reads cannot publish an incomplete catalog.
 
-For each open public quarantine missing from curation, the worker imports the
-original question ID and supported content fields. Existing IDs are skipped,
+For every public question missing from curation, the worker imports the
+original question ID and supported content fields, prioritizing open quarantines
+but also including active and other lifecycle states. Missing IDs are checked
+in batches of at most 1000; content is fetched in batches of at most 50. Existing IDs are skipped,
 never upserted: local corrections, assignments, statuses, comments and concurrent
 edits remain intact. The existing source trigger creates the pending curation
 entry and sync event so every connected curator receives the imported question.
@@ -88,12 +90,23 @@ Verify the schedule and sanitized run results as a database administrator:
 select jobname, schedule, active from cron.job where jobname = 'apex-question-sync';
 select status, created_at, finished_at, imported, source_count, error
 from curation_private.apex_sync_runs order by created_at desc limit 5;
+
+-- After a successful backfill, missing_count should be zero.
+select count(*) as missing_count
+from curation_private.apex_question_states s
+left join public.questions q on q.id=s.question_id
+where q.id is null;
 ```
 
 Do not log request headers, run token hashes, server secrets or private source
 data. Public clients cannot access private tables or invoke any worker RPC.
 
 Validation: `npm run lint`, `npm test`, `npm run build`. Tests cover worker
-pagination, source failures, missing imports, edit preservation, idempotency,
+pagination, source failures, missing active and quarantined imports, bounded batches,
+incorrect content responses, edit preservation, idempotency,
 atomic availability, token reuse, worker permissions, throttling, session checks,
 active/inactive filters, and quarantine precedence under descending sort.
+
+## Scope and rollout
+
+This fix backfills missing catalog IDs without overwriting existing rows or modifying the Apex source. Content changes to existing IDs and publication of approved corrections remain separate workflows; do not turn the import into an unconditional upsert. After merging, deploy the worker to the curation project using the command above and verify the next successful run and missing count. No new migration or cron change is required.
